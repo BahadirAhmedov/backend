@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, func
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, func, Index, UniqueConstraint, Text, Boolean
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.core.database import Base
@@ -190,3 +190,124 @@ class AuditLog(Base):
 
     def __repr__(self) -> str:
         return f"AuditLog(id={self.id}, entity_type={self.entity_type!r}, entity_id={self.entity_id}, action={self.action!r})"
+
+class Chat(Base):
+    __tablename__ = "chat"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+
+    # Например: "Общий чат", "Чат проекта X"
+    title: Mapped[str | None] = mapped_column(String(80), nullable=True)
+
+    # Публичный чат доступен всем (или всем авторизованным)
+    is_public: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+    # Если хочешь привязку к проекту (очень логично для твоего проекта) — оставь:
+    # project_id: Mapped[int | None] = mapped_column(ForeignKey("project.id"), nullable=True, index=True)
+
+    members: Mapped[list["ChatMember"]] = relationship(
+        back_populates="chat",
+        cascade="all, delete-orphan",
+    )
+    messages: Mapped[list["ChatMessage"]] = relationship(
+        back_populates="chat",
+        cascade="all, delete-orphan",
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class ChatMember(Base):
+    """
+    Участник чата. Здесь храним:
+    - кто состоит в чате
+    - роль (опционально)
+    - joined/left
+    - last_read_message_id (чтобы потом легко делать "непрочитанные")
+    """
+
+    __tablename__ = "chat_member"
+    __table_args__ = (
+        UniqueConstraint("chat_id", "user_id", name="uq_chat_member_chat_user"),
+        Index("ix_chat_member_chat_id", "chat_id"),
+        Index("ix_chat_member_user_id", "user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(ForeignKey("chat.id"), nullable=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("user.id"), nullable=False)
+
+    # Можно потом расширять: owner/admin/teacher/member
+    role: Mapped[str] = mapped_column(String(20), nullable=False, default="member")
+
+    joined_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # На будущее: last read
+    last_read_message_id: Mapped[int | None] = mapped_column(
+        ForeignKey("chat_message.id"),
+        nullable=True,
+    )
+
+    chat: Mapped["Chat"] = relationship(back_populates="members")
+    user: Mapped["User"] = relationship()
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class ChatMessage(Base):
+    """
+    Сообщения в чате.
+    - client_id помогает идемпотентно обрабатывать повторную отправку по WS (ретраи).
+    - deleted_at позволяет "удалять" без физического удаления.
+    - edited_at для редактирования.
+    """
+
+    __tablename__ = "chat_message"
+    __table_args__ = (
+        # Один и тот же client_id от одного sender не должен создать 2 сообщения
+        UniqueConstraint("sender_id", "client_id", name="uq_chat_message_sender_client"),
+        # Быстрый фид сообщений по чату
+        Index("ix_chat_message_chat_created", "chat_id", "created_at"),
+        Index("ix_chat_message_chat_id", "chat_id"),
+        Index("ix_chat_message_sender_id", "sender_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+
+    chat_id: Mapped[int] = mapped_column(ForeignKey("chat.id"), nullable=False)
+    sender_id: Mapped[int] = mapped_column(ForeignKey("user.id"), nullable=False)
+
+    # Для идемпотентности отправки (передавай с фронта/клиента по WS)
+    client_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+
+    # Ответ на сообщение (опционально)
+    reply_to_id: Mapped[int | None] = mapped_column(ForeignKey("chat_message.id"), nullable=True)
+
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    chat: Mapped["Chat"] = relationship(back_populates="messages")
+    sender: Mapped["User"] = relationship()
+    reply_to: Mapped["ChatMessage | None"] = relationship(remote_side="ChatMessage.id")
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
